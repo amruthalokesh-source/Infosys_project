@@ -112,6 +112,7 @@ const toProviderTone = (status) => {
 const normalizeBookingStatus = (value = "") => {
   const normalized = String(value || "").trim().toUpperCase();
   if (!normalized) return "Pending";
+  if (normalized.includes("PAID")) return "Paid";
   if (normalized.includes("CANCEL")) return "Cancelled";
   if (normalized.includes("REJECT") || normalized.includes("DECLIN")) return "Cancelled";
   if (normalized.includes("COMPLETE")) return "Completed";
@@ -123,7 +124,7 @@ const normalizeBookingStatus = (value = "") => {
 };
 
 const bookingToneByStatus = (status) => {
-  if (status === "Confirmed" || status === "Completed") return "ok";
+  if (status === "Confirmed" || status === "Completed" || status === "Paid") return "ok";
   if (status === "Pending") return "warn";
   return "alert";
 };
@@ -131,8 +132,41 @@ const bookingToneByStatus = (status) => {
 const bookingStatusLabel = (status) => {
   if (status === "Confirmed") return "Confirmed";
   if (status === "Completed") return "Completed";
+  if (status === "Paid") return "Paid";
   if (status === "Cancelled") return "Cancelled";
   return "Pending";
+};
+
+const disputeStatusKey = (status = "") =>
+  String(status || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+
+const normalizeDisputeStatus = (status = "") => {
+  const normalized = disputeStatusKey(status);
+  if (!normalized) return "OPEN";
+  if (normalized.includes("REFUND_IN_PROGRESS")) return "REFUND_IN_PROGRESS";
+  if (normalized.includes("PROVIDER_RESPONDED")) return "PROVIDER_RESPONDED";
+  if (normalized.includes("UNDER_REVIEW")) return "UNDER_REVIEW";
+  if (normalized.includes("ESCAL")) return "ESCALATED";
+  if (normalized.includes("REJECT")) return "REJECTED";
+  if (normalized.includes("REFUND")) return "REFUNDED";
+  if (normalized.includes("RESOLV")) return "RESOLVED";
+  if (normalized.includes("OPEN")) return "OPEN";
+  return normalized;
+};
+
+const isClosedDisputeStatus = (status = "") => {
+  const normalized = normalizeDisputeStatus(status);
+  return normalized === "RESOLVED" || normalized === "REFUNDED" || normalized === "REJECTED";
+};
+
+const disputeToneByStatus = (status = "") => {
+  const normalized = normalizeDisputeStatus(status);
+  if (isClosedDisputeStatus(normalized)) return "ok";
+  if (normalized === "ESCALATED") return "alert";
+  return "warn";
 };
 
 const createId = (prefix) =>
@@ -302,6 +336,50 @@ const buildBookingEntry = (booking = {}) => {
     tone: bookingToneByStatus(status),
     createdAt: booking.createdAt || new Date().toISOString(),
     updatedAt: booking.updatedAt || booking.createdAt || new Date().toISOString()
+  };
+};
+
+const buildDisputeEntry = (dispute = {}) => {
+  const normalizedStatus = normalizeDisputeStatus(dispute.status);
+  const createdAt = dispute.createdAt || new Date().toISOString();
+  const updatedAt = dispute.updatedAt || createdAt;
+  const shouldBeClosed = isClosedDisputeStatus(normalizedStatus);
+
+  return {
+    id: dispute.id || createId("dsp"),
+    bookingId: dispute.bookingId != null ? dispute.bookingId : "",
+    customerId: dispute.customerId ?? null,
+    providerId: dispute.providerId ?? null,
+    ticket: String(dispute.ticket || "").trim() || "DSP-0000",
+    customerName:
+      String(dispute.customerName || dispute.customer || "").trim() || "Customer",
+    customer:
+      String(dispute.customerName || dispute.customer || "").trim() || "Customer",
+    customerEmail: normalizeEmail(dispute.customerEmail || ""),
+    providerName:
+      String(dispute.providerName || dispute.provider || "").trim() || "Provider",
+    provider:
+      String(dispute.providerName || dispute.provider || "").trim() || "Provider",
+    providerEmail: normalizeEmail(dispute.providerEmail || ""),
+    serviceCategory: String(dispute.serviceCategory || dispute.category || "").trim(),
+    serviceSubcategory:
+      String(dispute.serviceSubcategory || dispute.subcategory || "").trim(),
+    bookingAmount: Number(dispute.bookingAmount || dispute.amount || 0),
+    bookingDate: String(dispute.bookingDate || "").trim(),
+    bookingTimeSlot: String(dispute.bookingTimeSlot || dispute.timeSlot || "").trim(),
+    issueDescription:
+      String(dispute.issueDescription || dispute.issue || "").trim() || "Not specified",
+    issue:
+      String(dispute.issueDescription || dispute.issue || "").trim() || "Not specified",
+    providerResponse: String(dispute.providerResponse || "").trim(),
+    adminNotes: String(dispute.adminNotes || "").trim(),
+    status: normalizedStatus,
+    tone: dispute.tone || disputeToneByStatus(normalizedStatus),
+    resolvedAt:
+      dispute.resolvedAt ||
+      (shouldBeClosed ? dispute.updatedAt || updatedAt || new Date().toISOString() : null),
+    createdAt,
+    updatedAt
   };
 };
 
@@ -585,15 +663,16 @@ const withDerivedData = (incomingData) => {
     ...(baseData.adminSettings || {})
   };
 
-  const disputeQueue = ensureArray(baseData.disputeQueue).map((dispute) => ({
-    id: dispute.id || createId("dsp"),
-    ticket: dispute.ticket || "DSP-0000",
-    customer: dispute.customer || "Customer",
-    provider: dispute.provider || "Provider",
-    issue: dispute.issue || "Not specified",
-    status: dispute.status || "Open",
-    tone: dispute.tone || "warn"
-  }));
+  const disputeQueue = dedupeBy(
+    ensureArray(baseData.disputeQueue)
+      .map((dispute) => buildDisputeEntry(dispute))
+      .sort((a, b) => {
+        const left = new Date(a.updatedAt || a.createdAt || 0).getTime();
+        const right = new Date(b.updatedAt || b.createdAt || 0).getTime();
+        return right - left;
+      }),
+    (dispute) => String(dispute.id || "").trim()
+  );
 
   const adminProviderChat = ensureArray(baseData.adminProviderChat)
     .map((message) => {
@@ -637,7 +716,7 @@ const withDerivedData = (incomingData) => {
 
   const completedJobsByProvider = {};
   bookings.forEach((booking) => {
-    if (booking.status !== "Completed") return;
+    if (booking.status !== "Completed" && booking.status !== "Paid") return;
     if (!booking.providerEmail) return;
     completedJobsByProvider[booking.providerEmail] =
       Number(completedJobsByProvider[booking.providerEmail] || 0) + 1;
@@ -1236,13 +1315,78 @@ export const AppDataProvider = ({ children }) => {
       });
     };
 
-    const updateDisputeStatus = (disputeId, status, tone = "warn") => {
+    const raiseDispute = (payload = {}) => {
+      const issueDescription = String(payload.issueDescription || payload.issue || "").trim();
+      if (!issueDescription) return null;
+
+      const bookingKey = String(payload.bookingId ?? "").trim();
+      const nowIso = new Date().toISOString();
+      let created = null;
+
+      setPortalData((prev) => {
+        const duplicateActiveDispute = prev.disputeQueue.find((dispute) => {
+          const existingBookingKey = String(dispute.bookingId ?? "").trim();
+          if (!bookingKey || existingBookingKey !== bookingKey) return false;
+          return !isClosedDisputeStatus(dispute.status);
+        });
+
+        if (duplicateActiveDispute) {
+          created = duplicateActiveDispute;
+          return prev;
+        }
+
+        const disputeEntry = buildDisputeEntry({
+          id: payload.id,
+          bookingId: payload.bookingId,
+          customerId: payload.customerId,
+          customerName: payload.customerName,
+          customerEmail: payload.customerEmail,
+          providerId: payload.providerId,
+          providerName: payload.providerName,
+          providerEmail: payload.providerEmail,
+          serviceCategory: payload.serviceCategory,
+          serviceSubcategory: payload.serviceSubcategory,
+          bookingAmount: payload.bookingAmount,
+          bookingDate: payload.bookingDate,
+          bookingTimeSlot: payload.bookingTimeSlot,
+          issueDescription,
+          status: payload.status || "OPEN",
+          tone: payload.tone || disputeToneByStatus(payload.status || "OPEN"),
+          createdAt: payload.createdAt || nowIso,
+          updatedAt: payload.updatedAt || nowIso
+        });
+
+        created = disputeEntry;
+        return withDerivedData({
+          ...prev,
+          disputeQueue: [disputeEntry, ...prev.disputeQueue]
+        });
+      });
+
+      return created;
+    };
+
+    const updateDisputeStatus = (disputeId, status, tone = "", adminNotes = "") => {
+      const normalizedStatus = normalizeDisputeStatus(status);
+      const nowIso = new Date().toISOString();
+
       setPortalData((prev) =>
         withDerivedData({
           ...prev,
-          disputeQueue: prev.disputeQueue.map((dispute) =>
-            dispute.id === disputeId ? { ...dispute, status, tone } : dispute
-          )
+          disputeQueue: prev.disputeQueue.map((dispute) => {
+            if (dispute.id !== disputeId) return dispute;
+            const resolvedAt = isClosedDisputeStatus(normalizedStatus)
+              ? dispute.resolvedAt || nowIso
+              : null;
+            return {
+              ...dispute,
+              status: normalizedStatus,
+              tone: tone || disputeToneByStatus(normalizedStatus),
+              adminNotes: String(adminNotes || dispute.adminNotes || "").trim(),
+              resolvedAt,
+              updatedAt: nowIso
+            };
+          })
         })
       );
     };
@@ -1393,6 +1537,8 @@ export const AppDataProvider = ({ children }) => {
           statusText = "Booking confirmed. Chat is now enabled for this booking.";
         } else if (normalizedStatus === "Completed") {
           statusText = "Service marked as completed by provider. Please submit your rating and review.";
+        } else if (normalizedStatus === "Paid") {
+          statusText = "Payment completed. Amount has been credited to provider wallet.";
         } else if (normalizedStatus === "Cancelled") {
           statusText = normalizedProviderEmail
             ? "Booking was cancelled by provider."
@@ -1585,6 +1731,7 @@ export const AppDataProvider = ({ children }) => {
       holdProvider,
       getProviderAccessStatus,
       updateVerificationStatus,
+      raiseDispute,
       updateDisputeStatus,
       addAdminProviderMessage,
       addCustomerProviderMessage,

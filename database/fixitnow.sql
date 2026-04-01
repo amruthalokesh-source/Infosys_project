@@ -26,7 +26,7 @@ CREATE TABLE `bookings` (
   `id` bigint NOT NULL AUTO_INCREMENT,
   `booking_date` date NOT NULL,
   `created_at` datetime(6) DEFAULT NULL,
-  `status` enum('CANCELLED','COMPLETED','CONFIRMED','PENDING') NOT NULL,
+  `status` enum('CANCELLED','COMPLETED','CONFIRMED','PAID','PENDING') NOT NULL,
   `time_slot` varchar(255) NOT NULL,
   `customer_id` bigint NOT NULL,
   `provider_id` bigint NOT NULL,
@@ -50,6 +50,61 @@ LOCK TABLES `bookings` WRITE;
 INSERT INTO `bookings` VALUES (1,'2024-03-25','2026-03-11 16:27:25.727628','COMPLETED','09:00:00 - 11:00:00',3,2,1),(2,'2024-03-13','2026-03-12 16:24:10.569317','COMPLETED','09:00:00 - 11:00:00',3,2,1),(3,'2024-03-25','2026-03-12 16:39:50.007951','CANCELLED','09:00:00 - 10:00:00',3,2,1),(4,'2026-03-20','2026-03-14 13:26:21.375297','COMPLETED','09:00 - 11:00',3,2,1),(5,'2024-03-25','2026-03-14 15:53:52.386905','COMPLETED','09:00:00 - 11:00:00',3,4,6);
 /*!40000 ALTER TABLE `bookings` ENABLE KEYS */;
 UNLOCK TABLES;
+
+--
+-- Table structure for table `disputes`
+--
+
+DROP TABLE IF EXISTS `disputes`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `disputes` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `admin_notes` varchar(1000) DEFAULT NULL,
+  `created_at` datetime(6) DEFAULT NULL,
+  `issue_description` varchar(1000) NOT NULL,
+  `provider_response` varchar(1000) DEFAULT NULL,
+  `resolved_at` datetime(6) DEFAULT NULL,
+  `status` varchar(50) NOT NULL,
+  `updated_at` datetime(6) DEFAULT NULL,
+  `booking_id` bigint NOT NULL,
+  `customer_id` bigint NOT NULL,
+  `provider_id` bigint NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_disputes_booking` (`booking_id`),
+  KEY `idx_disputes_customer` (`customer_id`),
+  KEY `idx_disputes_provider` (`provider_id`),
+  KEY `idx_disputes_status` (`status`),
+  CONSTRAINT `FK_disputes_booking` FOREIGN KEY (`booking_id`) REFERENCES `bookings` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `FK_disputes_customer` FOREIGN KEY (`customer_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `FK_disputes_provider` FOREIGN KEY (`provider_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `payments`
+--
+
+DROP TABLE IF EXISTS `payments`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `payments` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `amount` decimal(10,2) NOT NULL,
+  `payment_date` datetime(6) DEFAULT NULL,
+  `booking_id` bigint NOT NULL,
+  `customer_id` bigint NOT NULL,
+  `provider_id` bigint NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_payments_booking` (`booking_id`),
+  KEY `idx_payments_customer` (`customer_id`),
+  KEY `idx_payments_provider` (`provider_id`),
+  KEY `idx_payments_date` (`payment_date`),
+  CONSTRAINT `FK_payments_booking` FOREIGN KEY (`booking_id`) REFERENCES `bookings` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `FK_payments_customer` FOREIGN KEY (`customer_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `FK_payments_provider` FOREIGN KEY (`provider_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
 
 --
 -- Table structure for table `categories`
@@ -266,6 +321,7 @@ CREATE TABLE `users` (
   `id_proof_document_name` varchar(255) DEFAULT NULL,
   `id_proof_type` varchar(255) DEFAULT NULL,
   `is_active` bit(1) NOT NULL,
+  `wallet_balance` decimal(10,2) NOT NULL DEFAULT '0.00',
   `location` varchar(255) DEFAULT NULL,
   `name` varchar(255) NOT NULL,
   `password` varchar(255) NOT NULL,
@@ -284,7 +340,7 @@ CREATE TABLE `users` (
 
 LOCK TABLES `users` WRITE;
 /*!40000 ALTER TABLE `users` DISABLE KEYS */;
-INSERT INTO `users` VALUES (1,'APPROVED','2026-03-05 20:39:01.352949','admin@example.com',NULL,NULL,_binary '',NULL,'Admin User','$2a$10$3.AupDpUEyVAES8oGl7.v.4kUkbDCYQi9/7ZsWFIsyPKwZPopZBKa',NULL,'ADMIN',NULL,'2026-03-05 20:39:01.352949'),(2,'APPROVED','2026-03-05 20:39:35.959151','alice456@gmail.com','AADHAR_12345678','AADHAR',_binary '','New York, NY','Alice','$2a$10$E.Fc/h4F5e2GQG49nB4m6evlsxBqxgWQVVOsjWV5DADIUM5P88qbO','+1-555-5678','PROVIDER','Electrical','2026-03-05 20:39:35.959151'),(3,'APPROVED','2026-03-05 20:40:04.141913','john456@gmail.com',NULL,NULL,_binary '','New York, NY','John','$2a$10$B10dwI07b.dQuA510kygEOCoEEd6QsLhnXKyaPYvj8gE4dAyQPZGu','+1-555-1234','CUSTOMER',NULL,'2026-03-05 20:40:04.141913'),(4,'APPROVED','2026-03-06 11:02:00.296029','bob456@gmail.com','AADHAR_999999','AADHAR',_binary '','New York, NY','Bob','$2a$10$MOs1is2TOe03JJTyVvK77.NsdWIXFwyaHOOFnpD023gW0wod1guwy','+1-555-2222','PROVIDER','Plumbing','2026-03-06 11:02:00.296029'),(5,'APPROVED','2026-03-06 11:08:42.105967','charlie456@gmail.com','AADHAR_888888','AADHAR',_binary '','New York, NY','Charlie','$2a$10$zrllL7B9fjUNfmvcFEzTG.AQ1tItMzcciYWx6FXqXOjQuD598T.Fi','+1-555-3333','PROVIDER','Plumbing','2026-03-06 11:08:42.105967');
+INSERT INTO `users` VALUES (1,'APPROVED','2026-03-05 20:39:01.352949','admin@example.com',NULL,NULL,_binary '',0.00,NULL,'Admin User','$2a$10$3.AupDpUEyVAES8oGl7.v.4kUkbDCYQi9/7ZsWFIsyPKwZPopZBKa',NULL,'ADMIN',NULL,'2026-03-05 20:39:01.352949'),(2,'APPROVED','2026-03-05 20:39:35.959151','alice456@gmail.com','AADHAR_12345678','AADHAR',_binary '',0.00,'New York, NY','Alice','$2a$10$E.Fc/h4F5e2GQG49nB4m6evlsxBqxgWQVVOsjWV5DADIUM5P88qbO','+1-555-5678','PROVIDER','Electrical','2026-03-05 20:39:35.959151'),(3,'APPROVED','2026-03-05 20:40:04.141913','john456@gmail.com',NULL,NULL,_binary '',0.00,'New York, NY','John','$2a$10$B10dwI07b.dQuA510kygEOCoEEd6QsLhnXKyaPYvj8gE4dAyQPZGu','+1-555-1234','CUSTOMER',NULL,'2026-03-05 20:40:04.141913'),(4,'APPROVED','2026-03-06 11:02:00.296029','bob456@gmail.com','AADHAR_999999','AADHAR',_binary '',0.00,'New York, NY','Bob','$2a$10$MOs1is2TOe03JJTyVvK77.NsdWIXFwyaHOOFnpD023gW0wod1guwy','+1-555-2222','PROVIDER','Plumbing','2026-03-06 11:02:00.296029'),(5,'APPROVED','2026-03-06 11:08:42.105967','charlie456@gmail.com','AADHAR_888888','AADHAR',_binary '',0.00,'New York, NY','Charlie','$2a$10$zrllL7B9fjUNfmvcFEzTG.AQ1tItMzcciYWx6FXqXOjQuD598T.Fi','+1-555-3333','PROVIDER','Plumbing','2026-03-06 11:08:42.105967');
 /*!40000 ALTER TABLE `users` ENABLE KEYS */;
 UNLOCK TABLES;
 /*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;

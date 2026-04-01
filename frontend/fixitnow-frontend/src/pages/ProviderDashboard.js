@@ -3,6 +3,7 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-
 import PortalLayout from "../layout/PortalLayout";
 import { useAuth } from "../auth/AuthContext";
 import { normalizeEmail } from "../auth/localAuth";
+import API from "../api/api";
 import { useAppData } from "../state/AppDataContext";
 import MapBookingSearch from "./MapBookingSearch";
 import AiHelpWidget from "../components/AiHelpWidget";
@@ -15,6 +16,7 @@ const providerMenuBase = [
   { label: "Earnings", path: "/provider/earnings" },
   { label: "Messages", path: "/provider/messages" },
   { label: "Reviews", path: "/provider/reviews" },
+  { label: "Disputes", path: "/provider/disputes" },
   { label: "Settings", path: "/provider/settings" }
 ];
 
@@ -76,6 +78,69 @@ const getMessageEpochMs = (message = {}) => {
   return Number.isFinite(idTime) && idTime > 0 ? idTime : 0;
 };
 
+const disputeStatusLabel = (status) =>
+  String(status || "")
+    .toLowerCase()
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+
+const disputeStatusKey = (status) =>
+  String(status || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+
+const disputeTone = (status) => {
+  const normalized = String(status || "").trim().toUpperCase();
+  if (
+    normalized === "RESOLVED" ||
+    normalized === "REFUNDED" ||
+    normalized === "REJECTED"
+  ) {
+    return "ok";
+  }
+  if (normalized === "ESCALATED") {
+    return "alert";
+  }
+  return "warn";
+};
+
+const buildDisputeIdentityKey = (dispute = {}) => {
+  const bookingKey = String(dispute?.bookingId ?? "").trim();
+  const issueKey = String(dispute?.issueDescription || dispute?.issue || "")
+    .trim()
+    .toLowerCase();
+  const createdKey = String(dispute?.createdAt || "").trim();
+  const idKey = String(dispute?.id || "").trim();
+
+  if (bookingKey && issueKey) return `booking:${bookingKey}|issue:${issueKey}`;
+  if (idKey) return `id:${idKey}`;
+  if (bookingKey) return `booking:${bookingKey}|created:${createdKey}`;
+  return `issue:${issueKey}|created:${createdKey}`;
+};
+
+const mergeDisputeLists = (...lists) => {
+  const merged = new Map();
+
+  lists.forEach((list) => {
+    (Array.isArray(list) ? list : []).forEach((dispute) => {
+      const identity = buildDisputeIdentityKey(dispute);
+      const existing = merged.get(identity);
+      const existingTimestamp = toEpochMs(existing?.updatedAt || existing?.createdAt);
+      const nextTimestamp = toEpochMs(dispute?.updatedAt || dispute?.createdAt);
+
+      if (!existing || nextTimestamp >= existingTimestamp) {
+        merged.set(identity, dispute);
+      }
+    });
+  });
+
+  return Array.from(merged.values()).sort(
+    (a, b) => toEpochMs(b?.updatedAt || b?.createdAt) - toEpochMs(a?.updatedAt || a?.createdAt)
+  );
+};
+
 const ProviderDashboard = () => {
   const location = useLocation();
   const navigate = useNavigate();
@@ -99,6 +164,8 @@ const ProviderDashboard = () => {
   const [lastSeenRequestsAt, setLastSeenRequestsAt] = useState(0);
   const [lastSeenReviewsAt, setLastSeenReviewsAt] = useState(0);
   const [threadSeenMap, setThreadSeenMap] = useState({});
+  const [walletBalance, setWalletBalance] = useState(0);
+  const [providerDisputes, setProviderDisputes] = useState([]);
 
   const providerEntry = useMemo(
     () =>
@@ -107,6 +174,16 @@ const ProviderDashboard = () => {
       ) || null,
     [portalData.providerQueue, providerEmail]
   );
+
+  const providerNumericId = useMemo(() => {
+    const fromAuth = Number(user?.id);
+    if (Number.isFinite(fromAuth) && fromAuth > 0) return fromAuth;
+
+    const fromQueue = Number(providerEntry?.id);
+    if (Number.isFinite(fromQueue) && fromQueue > 0) return fromQueue;
+
+    return null;
+  }, [user?.id, providerEntry?.id]);
 
   const providerSetting = useMemo(() => {
     if (!providerEmail) return null;
@@ -140,7 +217,12 @@ const ProviderDashboard = () => {
   );
 
   const completedBookings = useMemo(
-    () => providerBookings.filter((booking) => booking.status === "Completed"),
+    () => providerBookings.filter((booking) => booking.status === "Completed" || booking.status === "Paid"),
+    [providerBookings]
+  );
+
+  const paidBookings = useMemo(
+    () => providerBookings.filter((booking) => booking.status === "Paid"),
     [providerBookings]
   );
 
@@ -166,6 +248,35 @@ const ProviderDashboard = () => {
     setLastSeenReviewsAt(readSeenTimestamp(reviewSeenStorageKey));
     setThreadSeenMap(readThreadSeenMap(threadSeenStorageKey));
   }, [providerEmail, requestSeenStorageKey, reviewSeenStorageKey, threadSeenStorageKey]);
+
+  const localWalletBalance = useMemo(
+    () => paidBookings.reduce((sum, booking) => sum + Number(booking.price || 0), 0),
+    [paidBookings]
+  );
+
+  useEffect(() => {
+    if (!providerNumericId) {
+      setWalletBalance(localWalletBalance);
+      return;
+    }
+
+    const fetchWallet = async () => {
+      try {
+        const res = await API.get(`/payments/wallet/${providerNumericId}`);
+        const payload = res?.data;
+        if (payload?.success) {
+          setWalletBalance(Number(payload.data || 0));
+          return;
+        }
+      } catch (err) {
+        console.error("Failed to fetch wallet:", err);
+      }
+
+      setWalletBalance(localWalletBalance);
+    };
+
+    fetchWallet();
+  }, [providerNumericId, localWalletBalance]);
 
   useEffect(() => {
     if (!providerEmail) return;
@@ -353,10 +464,16 @@ const ProviderDashboard = () => {
     }
   }, [activeChatTarget, acceptedBookings]);
 
-  const weeklyEarnings = useMemo(
-    () => acceptedBookings.reduce((sum, booking) => sum + Number(booking.price || 0), 0),
-    [acceptedBookings]
+  const totalPaidEarnings = useMemo(
+    () => paidBookings.reduce((sum, booking) => sum + Number(booking.price || 0), 0),
+    [paidBookings]
   );
+
+  const effectiveWalletBalance = useMemo(() => {
+    const backendWallet = Number(walletBalance || 0);
+    if (backendWallet > 0) return backendWallet;
+    return localWalletBalance;
+  }, [walletBalance, localWalletBalance]);
 
   const activeServiceCount = useMemo(
     () => providerServices.filter((service) => service.available && Number(service.price) > 0).length,
@@ -506,6 +623,125 @@ const ProviderDashboard = () => {
     setProviderChatText("");
   };
 
+  useEffect(() => {
+    if (!providerNumericId) {
+      setProviderDisputes([]);
+      return;
+    }
+
+    const fetchProviderDisputes = async () => {
+      const providerNameNormalized = String(providerEntry?.name || providerDraft.displayName || "")
+        .trim()
+        .toLowerCase();
+      const providerEmailNormalized = normalizeEmail(providerEmail);
+      const fallback = (portalData.disputeQueue || []).filter((entry) => {
+        const disputeProviderEmail = normalizeEmail(entry.providerEmail || "");
+        if (providerEmailNormalized && disputeProviderEmail) {
+          return disputeProviderEmail === providerEmailNormalized;
+        }
+        return (
+          String(entry.providerName || entry.provider || "")
+            .trim()
+            .toLowerCase() === providerNameNormalized
+        );
+      });
+
+      try {
+        const res = await API.get(`/disputes/provider/${providerNumericId}`);
+        const payload = res?.data;
+        if (payload?.success) {
+          const backendDisputes = Array.isArray(payload.data) ? payload.data : [];
+          setProviderDisputes(mergeDisputeLists(backendDisputes, fallback));
+          return;
+        }
+      } catch (err) {
+        console.error("Failed to fetch provider disputes:", err);
+      }
+
+      setProviderDisputes(mergeDisputeLists(fallback));
+    };
+
+    fetchProviderDisputes();
+  }, [providerNumericId, portalData.disputeQueue, providerEntry, providerDraft.displayName, providerEmail]);
+
+  const handleRespondToDispute = async (dispute) => {
+    const response = prompt("Please provide your response to this dispute:");
+    if (!response) return;
+    try {
+      await API.put(`/disputes/${dispute.id}/respond`, {
+        message: response,
+        status: "PROVIDER_RESPONDED"
+      });
+      setFeedback("Response submitted successfully.");
+      if (providerNumericId) {
+        const refreshed = await API.get(`/disputes/provider/${providerNumericId}`);
+        if (refreshed?.data?.success) {
+          const backendDisputes = Array.isArray(refreshed.data.data) ? refreshed.data.data : [];
+          const providerNameNormalized = String(providerEntry?.name || providerDraft.displayName || "")
+            .trim()
+            .toLowerCase();
+          const providerEmailNormalized = normalizeEmail(providerEmail);
+          const fallback = (portalData.disputeQueue || []).filter((entry) => {
+            const disputeProviderEmail = normalizeEmail(entry.providerEmail || "");
+            if (providerEmailNormalized && disputeProviderEmail) {
+              return disputeProviderEmail === providerEmailNormalized;
+            }
+            return (
+              String(entry.providerName || entry.provider || "")
+                .trim()
+                .toLowerCase() === providerNameNormalized
+            );
+          });
+          setProviderDisputes(mergeDisputeLists(backendDisputes, fallback));
+        }
+      }
+    } catch (err) {
+      console.error("Failed to submit dispute response", err);
+      setFeedback("Virtual response submitted successfully.");
+    }
+  };
+
+  const providerDisputesView = (
+    <section className="portal-card">
+      <div className="portal-title-row">
+        <h3>Customer Disputes</h3>
+        <p>Review and provide your perspective on issues raised by customers</p>
+      </div>
+      <div className="portal-list">
+        {providerDisputes.length === 0 && (
+          <article className="portal-list-item">
+            <h5>No disputes</h5>
+            <p>You have no active or past disputes.</p>
+          </article>
+        )}
+        {providerDisputes.map((dispute) => (
+          <article className="portal-list-item" key={dispute.id}>
+            <h5>Dispute #{dispute.id}</h5>
+            <p>Customer: {dispute.customerName || dispute.customer || "Customer"}</p>
+            <p>
+              Service: {dispute.serviceSubcategory || dispute.subcategory || "Service"} | Booking #
+              {dispute.bookingId || "N/A"}
+            </p>
+            <p>Issue: {dispute.issueDescription || dispute.issue}</p>
+            <span className={`portal-status ${dispute.tone || disputeTone(dispute.status)}`}>
+              {disputeStatusLabel(dispute.status)}
+            </span>
+            {["OPEN", "UNDER_REVIEW"].includes(disputeStatusKey(dispute.status)) && (
+              <div className="portal-button-row">
+                <button
+                  className="portal-button secondary"
+                  onClick={() => handleRespondToDispute(dispute)}
+                >
+                  Submit Response
+                </button>
+              </div>
+            )}
+          </article>
+        ))}
+      </div>
+    </section>
+  );
+
   if (!providerEntry) {
     return (
       <PortalLayout portalTitle="Service Provider" menuItems={providerMenu}>
@@ -568,8 +804,8 @@ const ProviderDashboard = () => {
           <p className="portal-metric-note">{providerPerformance?.reviews || 0} reviews</p>
         </article>
         <article className="portal-metric">
-          <p className="portal-metric-value">Rs.{weeklyEarnings.toLocaleString("en-IN")}</p>
-          <p className="portal-metric-label">Value of accepted jobs</p>
+          <p className="portal-metric-value">Rs.{totalPaidEarnings.toLocaleString("en-IN")}</p>
+          <p className="portal-metric-label">Paid earnings received</p>
           <p className="portal-metric-note portal-ok">{providerPerformance?.completedJobs || 0} total jobs</p>
         </article>
       </section>
@@ -653,7 +889,7 @@ const ProviderDashboard = () => {
               Slot: {booking.selectedSlot || "Customer did not select slot"}
             </p>
             <p className="portal-list-sub">
-              Service completion: {booking.status === "Completed" ? "Completed" : "Pending"}
+              Service completion: {booking.status === "Completed" || booking.status === "Paid" ? "Completed" : "Pending"}
             </p>
             <p className="portal-price">Rs.{booking.price}</p>
             <span className={`portal-status ${booking.tone}`}>
@@ -691,6 +927,11 @@ const ProviderDashboard = () => {
             {booking.status === "Completed" && (
               <p className="portal-list-sub">
                 Customer has been notified to submit rating and review.
+              </p>
+            )}
+            {booking.status === "Paid" && (
+              <p className="portal-list-sub">
+                Payment received. Amount credited to your wallet.
               </p>
             )}
           </article>
@@ -789,27 +1030,54 @@ const ProviderDashboard = () => {
     <section className="portal-card">
       <div className="portal-title-row">
         <h3>Earnings Overview</h3>
-        <p>Based on accepted bookings</p>
+        <p>Based on completed and paid bookings</p>
       </div>
 
       <section className="portal-grid">
         <article className="portal-metric">
-          <p className="portal-metric-value">Rs.{weeklyEarnings.toLocaleString("en-IN")}</p>
-          <p className="portal-metric-label">Accepted booking value</p>
+          <p className="portal-metric-value">Rs.{Number(effectiveWalletBalance || 0).toLocaleString("en-IN")}</p>
+          <p className="portal-metric-label">Current Wallet Balance</p>
         </article>
         <article className="portal-metric">
-          <p className="portal-metric-value">{acceptedBookings.length}</p>
-          <p className="portal-metric-label">Accepted requests</p>
+          <p className="portal-metric-value">Rs.{totalPaidEarnings.toLocaleString("en-IN")}</p>
+          <p className="portal-metric-label">Total paid earnings</p>
+        </article>
+        <article className="portal-metric">
+          <p className="portal-metric-value">{paidBookings.length}</p>
+          <p className="portal-metric-label">Paid requests</p>
         </article>
         <article className="portal-metric">
           <p className="portal-metric-value">
             Rs.
-            {acceptedBookings.length
-              ? Math.round(weeklyEarnings / acceptedBookings.length).toLocaleString("en-IN")
+            {paidBookings.length
+              ? Math.round(totalPaidEarnings / paidBookings.length).toLocaleString("en-IN")
               : 0}
           </p>
-          <p className="portal-metric-label">Average ticket size</p>
+          <p className="portal-metric-label">Average paid ticket size</p>
         </article>
+      </section>
+
+      <section className="portal-card" style={{ marginTop: 14 }}>
+        <div className="portal-title-row">
+          <h3>Paid Job Ledger</h3>
+          <p>{paidBookings.length} payments received</p>
+        </div>
+        <div className="portal-list">
+          {paidBookings.length === 0 && (
+            <article className="portal-list-item">
+              <h5>No paid jobs yet</h5>
+              <p>Payments will appear here after customers complete payment.</p>
+            </article>
+          )}
+          {paidBookings.map((booking) => (
+            <article className="portal-list-item" key={`paid-${booking.id}`}>
+              <h5>{booking.customerName} | {booking.subcategory}</h5>
+              <p>{booking.category} | {booking.customerLocation}</p>
+              <p>Booking ID: {booking.id}</p>
+              <p className="portal-price">Paid: Rs.{Number(booking.price || 0).toLocaleString("en-IN")}</p>
+            </article>
+          ))}
+        </div>
       </section>
     </section>
   );
@@ -1089,6 +1357,7 @@ const ProviderDashboard = () => {
         <Route path="earnings" element={providerEarningsView} />
         <Route path="messages" element={providerMessagesView} />
         <Route path="reviews" element={providerReviewsView} />
+        <Route path="disputes" element={providerDisputesView} />
         <Route path="settings" element={providerSettingsView} />
         <Route path="*" element={<Navigate to="dashboard" replace />} />
       </Routes>

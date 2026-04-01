@@ -71,4 +71,8 @@ public class User {
     @Column(nullable = false)
     @Builder.Default
     private Boolean isActive = true;
+
+    @Column(precision = 10, scale = 2)
+    @Builder.Default
+    private java.math.BigDecimal walletBalance = java.math.BigDecimal.ZERO;
 }

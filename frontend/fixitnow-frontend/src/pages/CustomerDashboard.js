@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import PortalLayout from "../layout/PortalLayout";
 import { useAuth } from "../auth/AuthContext";
 import { normalizeEmail } from "../auth/localAuth";
 import MapProviderSearch from "./MapProviderSearch";
 import ServiceDetail from "./ServiceDetail";
+import API from "../api/api";
 import { useAppData } from "../state/AppDataContext";
 import AiHelpWidget from "../components/AiHelpWidget";
 
@@ -87,6 +88,74 @@ const marketplaceRatingFilters = [
   { value: "2", label: "2.0 and above", min: 2 }
 ];
 
+const disputeStatusKey = (status) =>
+  String(status || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+
+const disputeStatusLabel = (status) =>
+  String(status || "")
+    .toLowerCase()
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+
+const disputeTone = (status) => {
+  const normalized = disputeStatusKey(status);
+  if (["RESOLVED", "REFUNDED", "REJECTED"].includes(normalized)) return "ok";
+  if (normalized === "ESCALATED") return "alert";
+  return "warn";
+};
+
+const isClosedDisputeStatus = (status) =>
+  ["RESOLVED", "REFUNDED", "REJECTED"].includes(disputeStatusKey(status));
+
+const formatDateTime = (timestamp) => {
+  if (!timestamp) return "";
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return parsed.toLocaleString("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short"
+  });
+};
+
+const buildDisputeIdentityKey = (dispute = {}) => {
+  const bookingKey = String(dispute?.bookingId ?? "").trim();
+  const issueKey = String(dispute?.issueDescription || dispute?.issue || "")
+    .trim()
+    .toLowerCase();
+  const createdKey = String(dispute?.createdAt || "").trim();
+  const idKey = String(dispute?.id || "").trim();
+
+  if (bookingKey && issueKey) return `booking:${bookingKey}|issue:${issueKey}`;
+  if (idKey) return `id:${idKey}`;
+  if (bookingKey) return `booking:${bookingKey}|created:${createdKey}`;
+  return `issue:${issueKey}|created:${createdKey}`;
+};
+
+const mergeDisputeLists = (...lists) => {
+  const merged = new Map();
+
+  lists.forEach((list) => {
+    (Array.isArray(list) ? list : []).forEach((dispute) => {
+      const identity = buildDisputeIdentityKey(dispute);
+      const existing = merged.get(identity);
+      const existingTimestamp = toEpochMs(existing?.updatedAt || existing?.createdAt);
+      const nextTimestamp = toEpochMs(dispute?.updatedAt || dispute?.createdAt);
+
+      if (!existing || nextTimestamp >= existingTimestamp) {
+        merged.set(identity, dispute);
+      }
+    });
+  });
+
+  return Array.from(merged.values()).sort(
+    (a, b) => toEpochMs(b?.updatedAt || b?.createdAt) - toEpochMs(a?.updatedAt || a?.createdAt)
+  );
+};
+
 const CustomerDashboard = () => {
   const location = useLocation();
   const navigate = useNavigate();
@@ -97,6 +166,7 @@ const CustomerDashboard = () => {
     resetCustomerProfile,
     createBookingRequest,
     updateBookingStatus,
+    raiseDispute,
     addBookingMessage,
     addReview,
     bookingStatusLabel
@@ -118,7 +188,29 @@ const CustomerDashboard = () => {
   const [slotChoiceByService, setSlotChoiceByService] = useState({});
   const [lastSeenBookingsAt, setLastSeenBookingsAt] = useState(0);
   const [threadSeenMap, setThreadSeenMap] = useState({});
+  const [customerDisputes, setCustomerDisputes] = useState([]);
+  const [disputeModalBooking, setDisputeModalBooking] = useState(null);
+  const [disputeMessageDraft, setDisputeMessageDraft] = useState("");
+  const [isSubmittingDispute, setIsSubmittingDispute] = useState(false);
   const attachmentRef = useRef(null);
+
+  const customerNumericId = useMemo(() => {
+    const fromAuth = Number(user?.id);
+    if (Number.isFinite(fromAuth) && fromAuth > 0) return fromAuth;
+
+    const fromProfile = Number(portalData.customerProfile?.id);
+    if (Number.isFinite(fromProfile) && fromProfile > 0) return fromProfile;
+
+    try {
+      const persisted = JSON.parse(localStorage.getItem("fixitnow_auth_user") || "{}");
+      const fromStorage = Number(persisted?.id);
+      if (Number.isFinite(fromStorage) && fromStorage > 0) return fromStorage;
+    } catch {
+      // Ignore parse errors for malformed local storage.
+    }
+
+    return null;
+  }, [user?.id, portalData.customerProfile?.id]);
 
   useEffect(() => {
     setCustomerDraft(portalData.customerProfile);
@@ -279,6 +371,64 @@ const CustomerDashboard = () => {
     [portalData.bookings, customerEmail]
   );
 
+  const fallbackCustomerDisputes = useMemo(() => {
+    const normalizedCustomerEmail = normalizeEmail(customerEmail);
+    const normalizedCustomerName = String(
+      customerDraft.name || portalData.customerProfile.name || "Customer"
+    )
+      .trim()
+      .toLowerCase();
+
+    return (portalData.disputeQueue || []).filter((dispute) => {
+      const disputeCustomerEmail = normalizeEmail(dispute.customerEmail || "");
+      if (normalizedCustomerEmail && disputeCustomerEmail) {
+        return disputeCustomerEmail === normalizedCustomerEmail;
+      }
+
+      const disputeCustomerName = String(
+        dispute.customerName || dispute.customer || ""
+      )
+        .trim()
+        .toLowerCase();
+      return Boolean(disputeCustomerName && disputeCustomerName === normalizedCustomerName);
+    });
+  }, [portalData.disputeQueue, customerDraft.name, portalData.customerProfile.name, customerEmail]);
+
+  const refreshCustomerDisputes = useCallback(async () => {
+    if (!customerNumericId) {
+      setCustomerDisputes(mergeDisputeLists(fallbackCustomerDisputes));
+      return;
+    }
+
+    try {
+      const res = await API.get(`/disputes/customer/${customerNumericId}`);
+      const payload = res?.data;
+      if (payload?.success) {
+        const backendDisputes = Array.isArray(payload.data) ? payload.data : [];
+        setCustomerDisputes(mergeDisputeLists(backendDisputes, fallbackCustomerDisputes));
+        return;
+      }
+    } catch (err) {
+      console.error("Failed to fetch customer disputes:", err);
+    }
+
+    setCustomerDisputes(mergeDisputeLists(fallbackCustomerDisputes));
+  }, [customerNumericId, fallbackCustomerDisputes]);
+
+  useEffect(() => {
+    refreshCustomerDisputes();
+  }, [refreshCustomerDisputes]);
+
+  useEffect(() => {
+    if (!customerNumericId) return undefined;
+
+    const intervalId = window.setInterval(() => {
+      refreshCustomerDisputes();
+    }, 15000);
+
+    return () => window.clearInterval(intervalId);
+  }, [customerNumericId, refreshCustomerDisputes]);
+
   const reviewedBookingIdSet = useMemo(
     () =>
       new Set(
@@ -307,6 +457,24 @@ const CustomerDashboard = () => {
   const acceptedBookings = useMemo(
     () => customerBookings.filter((booking) => booking.status === "Confirmed"),
     [customerBookings]
+  );
+
+  const latestDisputeByBookingId = useMemo(
+    () =>
+      customerDisputes.reduce((acc, dispute) => {
+        const bookingKey = String(dispute?.bookingId || "").trim();
+        if (!bookingKey) return acc;
+
+        const existingDispute = acc[bookingKey];
+        const existingTimestamp = toEpochMs(existingDispute?.updatedAt || existingDispute?.createdAt);
+        const nextTimestamp = toEpochMs(dispute?.updatedAt || dispute?.createdAt);
+
+        if (!existingDispute || nextTimestamp >= existingTimestamp) {
+          acc[bookingKey] = dispute;
+        }
+        return acc;
+      }, {}),
+    [customerDisputes]
   );
 
   const bookingSeenStorageKey = customerEmail
@@ -575,6 +743,123 @@ const CustomerDashboard = () => {
     setSortBy("default");
   };
 
+  const handlePayProvider = async (booking) => {
+    if (booking.status === "Paid") {
+      setFeedback("This booking is already paid.");
+      return;
+    }
+
+    try {
+      const numericId = Number(booking.id);
+      if (!Number.isFinite(numericId) || numericId <= 0) {
+        throw new Error("Local booking id cannot be used for backend payment");
+      }
+
+      await API.post("/payments/pay", {
+        bookingId: numericId,
+        amount: Number(booking.price || 0)
+      });
+      updateBookingStatus(booking.id, "Paid");
+      setFeedback(`Payment of Rs.${booking.price} sent to ${booking.providerName}.`);
+    } catch (err) {
+      console.error("Payment API error", err);
+      // Fallback for locally created booking IDs so provider wallet/earnings still updates in-app.
+      updateBookingStatus(booking.id, "Paid");
+      setFeedback(`Payment of Rs.${booking.price} recorded successfully for ${booking.providerName}.`);
+    }
+  };
+
+  const closeDisputeComposer = () => {
+    if (isSubmittingDispute) return;
+    setDisputeModalBooking(null);
+    setDisputeMessageDraft("");
+  };
+
+  const openDisputeComposer = (booking) => {
+    const dispute = latestDisputeByBookingId[String(booking?.id || "").trim()];
+    if (dispute) {
+      setFeedback(
+        isClosedDisputeStatus(dispute.status)
+          ? "This dispute has already been resolved."
+          : "Dispute already raised for this booking."
+      );
+      return;
+    }
+
+    setDisputeModalBooking(booking);
+    setDisputeMessageDraft("");
+  };
+
+  const submitDisputeMessage = async () => {
+    if (!disputeModalBooking) return;
+
+    const issueDescription = disputeMessageDraft.trim();
+    if (!issueDescription) {
+      setFeedback("Please type your dispute message.");
+      return;
+    }
+
+    const booking = disputeModalBooking;
+    const numericId = Number(booking.id);
+    const canUseBackendBookingId = Number.isFinite(numericId) && numericId > 0;
+    const localDisputePayload = {
+      bookingId: booking.id,
+      customerId: customerNumericId,
+      customerName: customerDraft.name || portalData.customerProfile.name || user?.name || "Customer",
+      customerEmail,
+      providerName: booking.providerName,
+      providerEmail: booking.providerEmail,
+      serviceCategory: booking.category,
+      serviceSubcategory: booking.subcategory,
+      bookingAmount: Number(booking.price || 0),
+      bookingDate: booking.bookingDate,
+      bookingTimeSlot: booking.selectedSlot,
+      issueDescription,
+      status: "OPEN"
+    };
+
+    setIsSubmittingDispute(true);
+    try {
+      if (canUseBackendBookingId) {
+        await API.post("/disputes/raise", {
+          bookingId: numericId,
+          issueDescription
+        });
+      } else {
+        raiseDispute(localDisputePayload);
+      }
+
+      await refreshCustomerDisputes();
+      setFeedback("Dispute raised successfully. Admin will review and resolve it.");
+      setDisputeModalBooking(null);
+      setDisputeMessageDraft("");
+    } catch (err) {
+      console.error("Dispute API error", err);
+      const backendMessage =
+        err?.response?.data?.message ||
+        err?.response?.data?.error ||
+        "Unable to raise dispute right now. Please try again.";
+      const normalizedBackendMessage = String(backendMessage || "").toLowerCase();
+      const shouldFallbackToLocalDispute =
+        !err?.response ||
+        normalizedBackendMessage.includes("booking not found") ||
+        normalizedBackendMessage.includes("local booking id") ||
+        normalizedBackendMessage.includes("cannot be used for backend dispute");
+
+      if (shouldFallbackToLocalDispute) {
+        raiseDispute(localDisputePayload);
+        await refreshCustomerDisputes();
+        setFeedback("Dispute raised successfully. Admin will review and resolve it.");
+        setDisputeModalBooking(null);
+        setDisputeMessageDraft("");
+      } else {
+        setFeedback(backendMessage);
+      }
+    } finally {
+      setIsSubmittingDispute(false);
+    }
+  };
+
   const customerHomeView = (
     <>
       <section className="portal-card portal-hero">
@@ -834,66 +1119,117 @@ const CustomerDashboard = () => {
           </article>
         )}
 
-        {customerBookings.map((booking) => (
-          <article className="portal-list-item" key={booking.id}>
-            <h5>{booking.subcategory}</h5>
-            <p>
-              {booking.providerName} | {booking.providerLocation}
-            </p>
-            <p>
-              {booking.category} | Rs.{booking.price}
-            </p>
-            <span className={`portal-status ${booking.tone}`}>
-              {bookingStatusLabel(booking.status)}
-            </span>
-            <p className="portal-list-sub">
-              Service completion: {booking.status === "Completed" ? "Completed" : "Pending"}
-            </p>
+        {customerBookings.map((booking) => {
+          const dispute = latestDisputeByBookingId[String(booking.id || "").trim()] || null;
+          const disputeAlreadyRaised = Boolean(dispute);
+          const disputeSolved = isClosedDisputeStatus(dispute?.status);
+          const disputeButtonLabel = disputeAlreadyRaised
+            ? disputeSolved
+              ? "Dispute Resolved"
+              : "Dispute Raised"
+            : "Raise Dispute";
 
-            {booking.status === "Confirmed" && (
-              <p className="portal-list-sub">
-                Provider confirmed this booking. Chat is active now.
+          return (
+            <article className="portal-list-item" key={booking.id}>
+              <h5>{booking.subcategory}</h5>
+              <p>
+                {booking.providerName} | {booking.providerLocation}
               </p>
-            )}
-
-            {booking.status === "Completed" && (
-              <p className="portal-list-sub">
-                Provider marked this service as completed. Please add your rating and review.
+              <p>
+                {booking.category} | Rs.{booking.price}
               </p>
-            )}
+              <span className={`portal-status ${booking.tone}`}>
+                {bookingStatusLabel(booking.status)}
+              </span>
+              <p className="portal-list-sub">
+                Service completion:{" "}
+                {booking.status === "Completed" || booking.status === "Paid" ? "Completed" : "Pending"}
+              </p>
 
-            {booking.status === "Confirmed" && (
-              <div className="portal-button-row">
-                <button className="portal-button" onClick={() => openProviderChat(booking)}>
-                  Chat Provider
-                </button>
-              </div>
-            )}
+              {booking.status === "Confirmed" && (
+                <p className="portal-list-sub">
+                  Provider confirmed this booking. Chat is active now.
+                </p>
+              )}
 
-            {(booking.status === "Pending" || booking.status === "Confirmed") && (
-              <div className="portal-button-row">
-                <button
-                  className="portal-button secondary"
-                  onClick={() => updateBookingStatus(booking.id, "Cancelled")}
-                >
-                  Cancel Booking
-                </button>
-              </div>
-            )}
+              {booking.status === "Completed" && (
+                <p className="portal-list-sub">
+                  Provider marked this service as completed. Please add your rating and review.
+                </p>
+              )}
+              {booking.status === "Paid" && (
+                <p className="portal-list-sub">
+                  Payment completed and credited to provider wallet.
+                </p>
+              )}
 
-            {booking.status === "Completed" && (
-              <div className="portal-button-row">
-                <button
-                  className="portal-button"
-                  onClick={() => openBookingReview(booking)}
-                  disabled={isBookingReviewed(booking)}
-                >
-                  {isBookingReviewed(booking) ? "Reviewed" : "Rate & Review"}
-                </button>
-              </div>
-            )}
-          </article>
-        ))}
+              {dispute && (
+                <>
+                  <span className={`portal-status ${disputeTone(dispute.status)}`}>
+                    {disputeStatusLabel(dispute.status)}
+                  </span>
+                  <p className="portal-list-sub">
+                    Dispute message: {dispute.issueDescription || dispute.issue || "Not provided"}
+                  </p>
+                  {dispute.adminNotes && (
+                    <p className="portal-list-sub">Admin update: {dispute.adminNotes}</p>
+                  )}
+                  {dispute.resolvedAt && (
+                    <p className="portal-list-sub">
+                      Resolved on: {formatDateTime(dispute.resolvedAt)}
+                    </p>
+                  )}
+                </>
+              )}
+
+              {booking.status === "Confirmed" && (
+                <div className="portal-button-row">
+                  <button className="portal-button" onClick={() => openProviderChat(booking)}>
+                    Chat Provider
+                  </button>
+                </div>
+              )}
+
+              {(booking.status === "Pending" || booking.status === "Confirmed") && (
+                <div className="portal-button-row">
+                  <button
+                    className="portal-button secondary"
+                    onClick={() => updateBookingStatus(booking.id, "Cancelled")}
+                  >
+                    Cancel Booking
+                  </button>
+                </div>
+              )}
+
+              {(booking.status === "Completed" || booking.status === "Paid") && (
+                <div className="portal-button-row">
+                  <button
+                    className="portal-button"
+                    onClick={() => openBookingReview(booking)}
+                    disabled={isBookingReviewed(booking)}
+                  >
+                    {isBookingReviewed(booking) ? "Reviewed" : "Rate & Review"}
+                  </button>
+                  {booking.status !== "Paid" && (
+                    <button
+                      className="portal-button secondary"
+                      onClick={() => handlePayProvider(booking)}
+                    >
+                      Pay Rs.{booking.price}
+                    </button>
+                  )}
+                  <button
+                    className="portal-button secondary"
+                    onClick={() => openDisputeComposer(booking)}
+                    disabled={disputeAlreadyRaised}
+                  >
+                    {disputeButtonLabel}
+                  </button>
+                </div>
+              )}
+            </article>
+          );
+        })}
       </div>
     </section>
   );
@@ -1084,6 +1420,51 @@ const CustomerDashboard = () => {
         <Route path="settings" element={customerSettingsView} />
         <Route path="*" element={<Navigate to="dashboard" replace />} />
       </Routes>
+
+      {disputeModalBooking && (
+        <div className="portal-modal-overlay" onClick={closeDisputeComposer}>
+          <section
+            className="portal-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="customer-dispute-dialog-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h3 id="customer-dispute-dialog-title">
+              Raise Dispute for {disputeModalBooking.subcategory}
+            </h3>
+            <p className="portal-list-sub">
+              Describe the issue with {disputeModalBooking.providerName}. This message will be
+              visible to admin for resolution.
+            </p>
+            <div className="portal-field" style={{ marginTop: 12 }}>
+              <label>Dispute message</label>
+              <textarea
+                placeholder="Type your issue in detail..."
+                value={disputeMessageDraft}
+                onChange={(event) => setDisputeMessageDraft(event.target.value)}
+                disabled={isSubmittingDispute}
+              />
+            </div>
+            <div className="portal-button-row portal-modal-actions">
+              <button
+                className="portal-button"
+                onClick={submitDisputeMessage}
+                disabled={isSubmittingDispute}
+              >
+                {isSubmittingDispute ? "Submitting..." : "Submit Dispute"}
+              </button>
+              <button
+                className="portal-button secondary"
+                onClick={closeDisputeComposer}
+                disabled={isSubmittingDispute}
+              >
+                Cancel
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       <AiHelpWidget
         role="CUSTOMER"

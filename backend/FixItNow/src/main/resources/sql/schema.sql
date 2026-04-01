@@ -3,6 +3,8 @@ CREATE DATABASE IF NOT EXISTS FixItNow;
 USE FixItNow;
 
 -- Drop tables in dependency order (tables with FKs first)
+DROP TABLE IF EXISTS payments;
+DROP TABLE IF EXISTS disputes;
 DROP TABLE IF EXISTS review_notifications;
 DROP TABLE IF EXISTS reviews;
 DROP TABLE IF EXISTS chat_messages;
@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users (
     service_type VARCHAR(100),
     id_proof_type VARCHAR(50),
     id_proof_document_name VARCHAR(255),
+    wallet_balance DECIMAL(10, 2) NOT NULL DEFAULT 0,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -130,6 +133,45 @@ CREATE TABLE IF NOT EXISTS bookings (
     INDEX idx_booking_date (booking_date),
     INDEX idx_provider_status (provider_id, status),
     INDEX idx_customer_status (customer_id, status)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Disputes Table
+CREATE TABLE IF NOT EXISTS disputes (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    booking_id BIGINT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    issue_description VARCHAR(1000) NOT NULL,
+    provider_response VARCHAR(1000),
+    admin_notes VARCHAR(1000),
+    status VARCHAR(50) NOT NULL DEFAULT 'OPEN',
+    resolved_at TIMESTAMP NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE,
+    FOREIGN KEY (customer_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY (provider_id) REFERENCES users (id) ON DELETE CASCADE,
+    INDEX idx_disputes_booking (booking_id),
+    INDEX idx_disputes_customer (customer_id),
+    INDEX idx_disputes_provider (provider_id),
+    INDEX idx_disputes_status (status)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+-- Payments Table
+CREATE TABLE IF NOT EXISTS payments (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    booking_id BIGINT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    provider_id BIGINT NOT NULL,
+    amount DECIMAL(10, 2) NOT NULL,
+    payment_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (booking_id) REFERENCES bookings (id) ON DELETE CASCADE,
+    FOREIGN KEY (customer_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY (provider_id) REFERENCES users (id) ON DELETE CASCADE,
+    INDEX idx_payments_booking (booking_id),
+    INDEX idx_payments_customer (customer_id),
+    INDEX idx_payments_provider (provider_id),
+    INDEX idx_payments_date (payment_date)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
 -- Chat Messages Table (Booking-scoped messaging)

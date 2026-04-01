@@ -127,6 +127,11 @@ public class AuthenticationService {
                 .role(user.getRole())
                 .approvalStatus(user.getApprovalStatus())
                 .location(user.getLocation())
+                .phone(user.getPhone())
+                .serviceType(user.getServiceType())
+                .idProofType(user.getIdProofType())
+                .idProofDocumentName(user.getIdProofDocumentName())
+                .walletBalance(user.getWalletBalance())
                 .createdAt(user.getCreatedAt())
                 .isActive(user.getIsActive())
                 .build();

@@ -9,6 +9,7 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 import java.time.LocalDateTime;
+import java.math.BigDecimal;
 
 @NoArgsConstructor
 @AllArgsConstructor
@@ -23,6 +24,11 @@ public class UserInfoDTO {
     private UserRole role;
     private ApprovalStatus approvalStatus;
     private String location;
+    private String phone;
+    private String serviceType;
+    private String idProofType;
+    private String idProofDocumentName;
+    private BigDecimal walletBalance;
     private LocalDateTime createdAt;
     private Boolean isActive;
 }

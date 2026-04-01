@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import PortalLayout from "../layout/PortalLayout";
+import API from "../api/api";
 import { useAppData } from "../state/AppDataContext";
+import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend, BarChart, Bar, XAxis, YAxis, CartesianGrid } from "recharts";
 
 const adminMenu = [
   { label: "Dashboard", path: "/admin/dashboard" },
@@ -11,6 +13,148 @@ const adminMenu = [
   { label: "Messages", path: "/admin/messages" },
   { label: "Settings", path: "/admin/settings" }
 ];
+
+const disputeStatusLabel = (status) =>
+  String(status || "")
+    .toLowerCase()
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+
+const disputeStatusKey = (status) =>
+  String(status || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, "_");
+
+const disputeTone = (status) => {
+  const normalized = disputeStatusKey(status);
+  if (["RESOLVED", "REFUNDED", "REJECTED"].includes(normalized)) return "ok";
+  if (normalized === "ESCALATED") return "alert";
+  return "warn";
+};
+
+const isClosedDisputeStatus = (status) =>
+  ["RESOLVED", "REFUNDED", "REJECTED"].includes(disputeStatusKey(status));
+
+const formatDateTime = (timestamp) => {
+  if (!timestamp) return "";
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return parsed.toLocaleString("en-IN", {
+    dateStyle: "medium",
+    timeStyle: "short"
+  });
+};
+
+const toEpochMs = (value) => {
+  const parsed = new Date(value || "").getTime();
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+};
+
+const buildDisputeIdentityKey = (dispute = {}) => {
+  const bookingKey = String(dispute?.bookingId ?? "").trim();
+  const issueKey = String(dispute?.issueDescription || dispute?.issue || "")
+    .trim()
+    .toLowerCase();
+  const createdKey = String(dispute?.createdAt || "").trim();
+  const idKey = String(dispute?.id || "").trim();
+
+  if (bookingKey && issueKey) return `booking:${bookingKey}|issue:${issueKey}`;
+  if (idKey) return `id:${idKey}`;
+  if (bookingKey) return `booking:${bookingKey}|created:${createdKey}`;
+  return `issue:${issueKey}|created:${createdKey}`;
+};
+
+const mergeDisputeLists = (...lists) => {
+  const merged = new Map();
+
+  lists.forEach((list) => {
+    (Array.isArray(list) ? list : []).forEach((dispute) => {
+      const identity = buildDisputeIdentityKey(dispute);
+      const existing = merged.get(identity);
+      const existingTimestamp = toEpochMs(existing?.updatedAt || existing?.createdAt);
+      const nextTimestamp = toEpochMs(dispute?.updatedAt || dispute?.createdAt);
+
+      if (!existing || nextTimestamp >= existingTimestamp) {
+        merged.set(identity, dispute);
+      }
+    });
+  });
+
+  return Array.from(merged.values()).sort(
+    (a, b) => toEpochMs(b?.updatedAt || b?.createdAt) - toEpochMs(a?.updatedAt || a?.createdAt)
+  );
+};
+
+const toTopList = (items, limit = 5) =>
+  Object.entries(items || {})
+    .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
+    .slice(0, limit)
+    .map(([name, value]) => ({ name, value }));
+
+const buildFallbackAnalytics = (portalData) => {
+  const bookings = Array.isArray(portalData?.bookings) ? portalData.bookings : [];
+  const providerProfiles = Array.isArray(portalData?.providerProfiles) ? portalData.providerProfiles : [];
+
+  const mostBookedServices = toTopList(
+    bookings.reduce((acc, booking) => {
+      const key = booking?.subcategory || booking?.category || "Unknown";
+      acc[key] = Number(acc[key] || 0) + 1;
+      return acc;
+    }, {})
+  );
+
+  const locationTrends = toTopList(
+    bookings.reduce((acc, booking) => {
+      const key = booking?.customerLocation || booking?.providerLocation || "Unknown";
+      acc[key] = Number(acc[key] || 0) + 1;
+      return acc;
+    }, {})
+  );
+
+  const topProvidersByRating = providerProfiles
+    .map((provider) => ({ name: provider.name, value: Number(provider.rating || 0) }))
+    .sort((a, b) => Number(b.value || 0) - Number(a.value || 0))
+    .slice(0, 5);
+
+  const topProvidersByProblemsSolved = providerProfiles
+    .map((provider) => ({ name: provider.name, value: Number(provider.completedJobs || 0) }))
+    .sort((a, b) => Number(b.value || 0) - Number(a.value || 0))
+    .slice(0, 5);
+
+  const topEarningProviders = toTopList(
+    bookings
+      .filter((booking) => booking.status === "Paid")
+      .reduce((acc, booking) => {
+        const key = booking?.providerName || "Provider";
+        acc[key] = Number(acc[key] || 0) + Number(booking?.price || 0);
+        return acc;
+      }, {})
+  );
+
+  const totalRevenue = bookings
+    .filter((booking) => booking.status === "Paid")
+    .reduce((sum, booking) => sum + Number(booking.price || 0), 0);
+
+  return {
+    mostBookedServices,
+    topProvidersByRating,
+    topProvidersByJobs: topProvidersByProblemsSolved,
+    topProvidersByProblemsSolved,
+    topEarningProviders,
+    locationTrends,
+    totalRevenue,
+    totalProviderWalletBalance: totalRevenue,
+    openDisputesCount: (portalData?.disputeQueue || []).filter(
+      (entry) => !["RESOLVED", "REFUNDED", "REJECTED"].includes(disputeStatusKey(entry?.status))
+    ).length,
+    totalPaidBookings: bookings.filter((booking) => booking.status === "Paid").length,
+    pendingProviderVerifications: (portalData?.providerQueue || []).filter(
+      (provider) => provider.status !== "APPROVED"
+    ).length
+  };
+};
 
 const AdminDashboard = () => {
   const {
@@ -28,10 +172,54 @@ const AdminDashboard = () => {
   const [adminDraft, setAdminDraft] = useState(portalData.adminSettings);
   const [healthMessage, setHealthMessage] = useState("No health check run yet.");
   const [adminChatText, setAdminChatText] = useState("");
+  const [analyticsData, setAnalyticsData] = useState(buildFallbackAnalytics(portalData));
+  const [adminDisputes, setAdminDisputes] = useState([]);
 
   useEffect(() => {
     setAdminDraft(portalData.adminSettings);
   }, [portalData.adminSettings]);
+
+  useEffect(() => {
+    setAnalyticsData(buildFallbackAnalytics(portalData));
+  }, [portalData]);
+
+  useEffect(() => {
+    const fetchAnalytics = async () => {
+      try {
+        const res = await API.get("/admin/analytics");
+        if (res?.data?.success && res?.data?.data) {
+          setAnalyticsData(res.data.data);
+          return;
+        }
+      } catch (err) {
+        console.error("Failed to fetch analytics:", err);
+      }
+
+      setAnalyticsData(buildFallbackAnalytics(portalData));
+    };
+
+    fetchAnalytics();
+  }, [portalData]);
+
+  useEffect(() => {
+    const fetchDisputes = async () => {
+      const localDisputes = Array.isArray(portalData.disputeQueue) ? portalData.disputeQueue : [];
+      try {
+        const res = await API.get("/disputes/all");
+        if (res?.data?.success) {
+          const backendDisputes = Array.isArray(res.data.data) ? res.data.data : [];
+          setAdminDisputes(mergeDisputeLists(backendDisputes, localDisputes));
+          return;
+        }
+      } catch (err) {
+        console.error("Failed to fetch disputes:", err);
+      }
+
+      setAdminDisputes(mergeDisputeLists(localDisputes));
+    };
+
+    fetchDisputes();
+  }, [portalData.disputeQueue]);
 
   const visibleVerificationQueue = useMemo(() => {
     const query = searchText.trim().toLowerCase();
@@ -53,13 +241,12 @@ const AdminDashboard = () => {
   }, [portalData.userVerificationQueue, portalData.providerQueue]);
 
   const openDisputeCount = useMemo(
-    () => portalData.disputeQueue.filter((dispute) => dispute.status !== "Resolved").length,
-    [portalData.disputeQueue]
-  );
-
-  const resolvedDisputeCount = useMemo(
-    () => portalData.disputeQueue.filter((dispute) => dispute.status === "Resolved").length,
-    [portalData.disputeQueue]
+    () =>
+      adminDisputes.filter(
+        (dispute) =>
+          !["RESOLVED", "REFUNDED", "REJECTED"].includes(disputeStatusKey(dispute.status))
+      ).length,
+    [adminDisputes]
   );
 
   const averageProviderRating = useMemo(() => {
@@ -82,11 +269,6 @@ const AdminDashboard = () => {
       portalData.providerProfiles.reduce((sum, profile) => sum + Number(profile.reviews || 0), 0),
     [portalData.providerProfiles]
   );
-
-  const resolutionRate = useMemo(() => {
-    if (!portalData.disputeQueue.length) return "0";
-    return ((resolvedDisputeCount / portalData.disputeQueue.length) * 100).toFixed(1);
-  }, [portalData.disputeQueue.length, resolvedDisputeCount]);
 
   const providerNameByEmail = useMemo(
     () =>
@@ -118,12 +300,22 @@ const AdminDashboard = () => {
     setFeedback("Snapshot exported successfully.");
   };
 
-  const onApproveProvider = (provider) => {
+  const onApproveProvider = async (provider) => {
+    try {
+      await API.put(`/admin/providers/${provider.id}/approve`);
+    } catch (err) {
+      console.error("Provider approve API failed, applying local update:", err);
+    }
     approveProvider(provider.id);
     setFeedback(`${provider.name} approved.`);
   };
 
-  const onHoldProvider = (provider) => {
+  const onHoldProvider = async (provider) => {
+    try {
+      await API.put(`/admin/providers/${provider.id}/hold`);
+    } catch (err) {
+      console.error("Provider hold API failed, applying local update:", err);
+    }
     holdProvider(provider.id);
     setFeedback(`${provider.name} moved to hold state.`);
   };
@@ -143,9 +335,46 @@ const AdminDashboard = () => {
     setFeedback(`Verification status updated to ${status}.`);
   };
 
-  const markDispute = (disputeId, status, tone) => {
-    updateDisputeStatus(disputeId, status, tone);
-    setFeedback(`Dispute marked as ${status}.`);
+  const markDispute = async (disputeId, status, tone) => {
+    const backendStatus = disputeStatusKey(status);
+    const adminMessageByStatus = {
+      RESOLVED: "Issue reviewed and marked as resolved by admin.",
+      ESCALATED: "Issue escalated for additional internal review.",
+      REFUND_IN_PROGRESS: "Refund process started by admin."
+    };
+    const adminMessage = adminMessageByStatus[backendStatus] || `Admin updated status to ${status}`;
+    const numericDisputeId = Number(disputeId);
+    const canUpdateBackend = Number.isFinite(numericDisputeId) && numericDisputeId > 0;
+
+    try {
+      if (canUpdateBackend) {
+        await API.put(`/disputes/${disputeId}/resolve`, {
+          message: adminMessage,
+          status: backendStatus
+        });
+
+        const refreshed = await API.get("/disputes/all");
+        if (refreshed?.data?.success) {
+          const refreshedBackendDisputes = Array.isArray(refreshed.data.data)
+            ? refreshed.data.data
+            : [];
+          setAdminDisputes(
+            mergeDisputeLists(refreshedBackendDisputes, Array.isArray(portalData.disputeQueue) ? portalData.disputeQueue : [])
+          );
+        }
+      }
+
+      updateDisputeStatus(disputeId, backendStatus, tone, adminMessage);
+      setFeedback(
+        canUpdateBackend
+          ? `Dispute marked as ${disputeStatusLabel(backendStatus)}.`
+          : `Dispute marked as ${disputeStatusLabel(backendStatus)} in dashboard.`
+      );
+    } catch (err) {
+      console.error("Dispute update failed", err);
+      updateDisputeStatus(disputeId, backendStatus, tone, adminMessage);
+      setFeedback(`Dispute updated in local dashboard as ${disputeStatusLabel(backendStatus)}.`);
+    }
   };
 
   const saveSettings = () => {
@@ -409,39 +638,79 @@ const AdminDashboard = () => {
       </div>
 
       <div className="portal-list">
-        {portalData.disputeQueue.map((dispute) => (
-          <article className="portal-list-item" key={dispute.id}>
-            <h5>{dispute.ticket}</h5>
-            <p>
-              {dispute.customer} vs {dispute.provider}
-            </p>
-            <p>{dispute.issue}</p>
-            <span className={`portal-status ${dispute.tone}`}>{dispute.status}</span>
-            <div className="portal-button-row">
-              <button
-                className="portal-button"
-                onClick={() => markDispute(dispute.id, "Resolved", "ok")}
-              >
-                Resolve
-              </button>
-              <button
-                className="portal-button secondary"
-                onClick={() => markDispute(dispute.id, "Escalated", "alert")}
-              >
-                Escalate
-              </button>
-            </div>
+        {adminDisputes.length === 0 && (
+          <article className="portal-list-item">
+            <h5>No disputes</h5>
+            <p>Customer-reported disputes will appear here.</p>
           </article>
-        ))}
+        )}
+
+        {adminDisputes.map((dispute) => {
+          const isClosed = isClosedDisputeStatus(dispute.status);
+          return (
+            <article className="portal-list-item" key={dispute.id}>
+              <h5>Dispute #{dispute.id}</h5>
+              <p>
+                {(dispute.customerName || dispute.customer || "Customer")} vs{" "}
+                {(dispute.providerName || dispute.provider || "Provider")}
+              </p>
+              <p className="portal-list-sub">
+                Service: {dispute.serviceSubcategory || "Service"} | Booking #
+                {dispute.bookingId || "N/A"}
+              </p>
+              <p>{dispute.issueDescription || dispute.issue}</p>
+              {dispute.providerResponse && (
+                <p className="portal-list-sub">Provider response: {dispute.providerResponse}</p>
+              )}
+              {dispute.adminNotes && (
+                <p className="portal-list-sub">Admin notes: {dispute.adminNotes}</p>
+              )}
+              {dispute.resolvedAt && (
+                <p className="portal-list-sub">Resolved at: {formatDateTime(dispute.resolvedAt)}</p>
+              )}
+              <span className={`portal-status ${dispute.tone || disputeTone(dispute.status)}`}>
+                {disputeStatusLabel(dispute.status)}
+              </span>
+              {!isClosed && (
+                <div className="portal-button-row">
+                  <button
+                    className="portal-button"
+                    onClick={() => markDispute(dispute.id, "RESOLVED", "ok")}
+                  >
+                    Resolve
+                  </button>
+                  <button
+                    className="portal-button secondary"
+                    onClick={() => markDispute(dispute.id, "ESCALATED", "alert")}
+                  >
+                    Escalate
+                  </button>
+                  <button
+                    className="portal-button secondary"
+                    onClick={() => markDispute(dispute.id, "REFUND_IN_PROGRESS", "warn")}
+                  >
+                    Start Refund
+                  </button>
+                </div>
+              )}
+            </article>
+          );
+        })}
       </div>
     </section>
   );
+
+  const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8'];
+  const metricsData = analyticsData || {};
+  const topRatedProvider = metricsData?.topProvidersByRating?.[0] || null;
+  const topSolvedProvider = metricsData?.topProvidersByProblemsSolved?.[0] || null;
+  const topEarningProvider = metricsData?.topEarningProviders?.[0] || null;
 
   const adminAnalyticsView = (
     <section className="portal-card">
       <div className="portal-title-row">
         <h3>Platform Analytics</h3>
-        <p>Operational and quality indicators</p>
+        <p>Operational and quality indicators with live data</p>
       </div>
 
       <section className="portal-grid">
@@ -449,24 +718,149 @@ const AdminDashboard = () => {
           <p className="portal-metric-value">{averageProviderRating.toFixed(1)}</p>
           <p className="portal-metric-label">Average provider rating</p>
         </article>
-
         <article className="portal-metric">
           <p className="portal-metric-value">{totalReviews}</p>
           <p className="portal-metric-label">Total reviews</p>
         </article>
-
         <article className="portal-metric">
           <p className="portal-metric-value">{totalCompletedJobs}</p>
           <p className="portal-metric-label">Completed jobs</p>
         </article>
-
         <article className="portal-metric">
-          <p className="portal-metric-value">{resolutionRate}%</p>
-          <p className="portal-metric-label">Dispute resolution rate</p>
+          <p className="portal-metric-value">
+            Rs. {Number(metricsData?.totalRevenue || 0).toLocaleString("en-IN")}
+          </p>
+          <p className="portal-metric-label">Gross Revenue</p>
+        </article>
+        <article className="portal-metric">
+          <p className="portal-metric-value">
+            Rs. {Number(metricsData?.totalProviderWalletBalance || 0).toLocaleString("en-IN")}
+          </p>
+          <p className="portal-metric-label">Provider Wallet Total</p>
+        </article>
+        <article className="portal-metric">
+          <p className="portal-metric-value">{Number(metricsData?.totalPaidBookings || 0)}</p>
+          <p className="portal-metric-label">Paid Bookings</p>
+        </article>
+        <article className="portal-metric">
+          <p className="portal-metric-value">{Number(metricsData?.openDisputesCount ?? openDisputeCount)}</p>
+          <p className="portal-metric-label">Open Disputes</p>
         </article>
       </section>
 
-      <div className="portal-button-row">
+      {/* Visual Analytics */}
+      <section className="portal-grid" style={{ marginTop: "24px", gridTemplateColumns: "1fr 1fr" }}>
+        <article className="portal-card" style={{ padding: "16px" }}>
+          <h4>Most Booked Services</h4>
+          {!metricsData?.mostBookedServices?.length ? (
+            <p style={{ marginTop: "16px" }}>Not enough data to graph.</p>
+          ) : (
+            <div style={{ width: "100%", height: 300, marginTop: "16px" }}>
+              <ResponsiveContainer>
+                <PieChart>
+                  <Pie
+                    data={metricsData.mostBookedServices}
+                    dataKey="value"
+                    nameKey="name"
+                    cx="50%"
+                    cy="50%"
+                    outerRadius={90}
+                    label
+                  >
+                    {metricsData.mostBookedServices.map((_, index) => (
+                      <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip />
+                  <Legend />
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </article>
+
+        <article className="portal-card" style={{ padding: "16px" }}>
+          <h4>Location Booking Trends</h4>
+          {!metricsData?.locationTrends?.length ? (
+            <p style={{ marginTop: "16px" }}>Not enough data to graph.</p>
+          ) : (
+            <div style={{ width: "100%", height: 300, marginTop: "16px" }}>
+              <ResponsiveContainer>
+                <BarChart data={metricsData.locationTrends} margin={{ top: 20, right: 30, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" tick={{fontSize: 12}} />
+                  <YAxis />
+                  <Tooltip />
+                  <Legend />
+                  <Bar dataKey="value" fill="#8884d8" name="Bookings" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </article>
+
+        <article className="portal-card" style={{ padding: "16px" }}>
+          <h4>Top Providers By Rating</h4>
+          {!metricsData?.topProvidersByRating?.length ? (
+            <p style={{ marginTop: "16px" }}>Not enough data to graph.</p>
+          ) : (
+            <div style={{ width: "100%", height: 300, marginTop: "16px" }}>
+              <ResponsiveContainer>
+                <BarChart data={metricsData.topProvidersByRating} margin={{ top: 20, right: 30, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" tick={{fontSize: 12}} />
+                  <YAxis />
+                  <Tooltip />
+                  <Legend />
+                  <Bar dataKey="value" fill="#00C49F" name="Rating" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </article>
+
+        <article className="portal-card" style={{ padding: "16px" }}>
+          <h4>Top Providers By Problems Solved</h4>
+          {!metricsData?.topProvidersByProblemsSolved?.length ? (
+            <p style={{ marginTop: "16px" }}>Not enough data to graph.</p>
+          ) : (
+            <div style={{ width: "100%", height: 300, marginTop: "16px" }}>
+              <ResponsiveContainer>
+                <BarChart data={metricsData.topProvidersByProblemsSolved} margin={{ top: 20, right: 30, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" tick={{fontSize: 12}} />
+                  <YAxis />
+                  <Tooltip />
+                  <Legend />
+                  <Bar dataKey="value" fill="#FF8042" name="Resolved Jobs" />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </article>
+      </section>
+
+      <section className="portal-grid" style={{ marginTop: "20px" }}>
+        <article className="portal-metric">
+          <p className="portal-metric-value">{topRatedProvider ? topRatedProvider.name : "N/A"}</p>
+          <p className="portal-metric-label">Best Provider By Rating</p>
+          <p className="portal-metric-note">{topRatedProvider ? `Score: ${topRatedProvider.value}` : "No ratings yet"}</p>
+        </article>
+        <article className="portal-metric">
+          <p className="portal-metric-value">{topSolvedProvider ? topSolvedProvider.name : "N/A"}</p>
+          <p className="portal-metric-label">Best Provider By Problems Solved</p>
+          <p className="portal-metric-note">{topSolvedProvider ? `${topSolvedProvider.value} jobs solved` : "No completed jobs yet"}</p>
+        </article>
+        <article className="portal-metric">
+          <p className="portal-metric-value">{topEarningProvider ? topEarningProvider.name : "N/A"}</p>
+          <p className="portal-metric-label">Top Earning Provider</p>
+          <p className="portal-metric-note">
+            {topEarningProvider ? `Rs. ${Number(topEarningProvider.value || 0).toLocaleString("en-IN")}` : "No paid jobs yet"}
+          </p>
+        </article>
+      </section>
+
+      <div className="portal-button-row" style={{ marginTop: "24px" }}>
         <button className="portal-button" onClick={runHealthCheck}>
           Generate Health Report
         </button>
